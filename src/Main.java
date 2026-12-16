@@ -1,10 +1,12 @@
 import java.math.BigDecimal;
 import java.math.RoundingMode;
+import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Scanner;
 import java.util.concurrent.Callable;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
@@ -14,6 +16,10 @@ import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.LongAdder;
 
+/**
+ * Точка входа: демонстрация работы банковской системы, многопоточный стресс-тест,
+ * бенчмарк стратегий блокировки и интерактивное консольное меню.
+ */
 public class Main {
     private static final int ACCOUNT_COUNT = 6;
     private static final BigDecimal INITIAL_BALANCE = new BigDecimal("1000.00");
@@ -21,7 +27,7 @@ public class Main {
     private static final int PHASE1_OPERATIONS = 6000;  // только переводы
     private static final int PHASE2_OPERATIONS = 6000;  // переводы + пополнения + снятия
 
-    /** Счётчики результатов операций (потокобезопасные). */
+    /** Потокобезопасные счётчики результатов операций. */
     private static final class Stats {
         final LongAdder transferOk = new LongAdder();
         final LongAdder transferFailed = new LongAdder();
@@ -34,7 +40,14 @@ public class Main {
     }
 
     public static void main(String[] args) {
-        Bank bank = new Bank();
+        if (args.length > 0 && "--menu".equalsIgnoreCase(args[0])) {
+            try (Scanner scanner = new Scanner(System.in)) {
+                runInteractiveMenu(new Bank(Path.of("journal.log")), scanner);
+            }
+            return;
+        }
+
+        Bank bank = new Bank(Path.of("journal.log"));
         for (int i = 0; i < ACCOUNT_COUNT; i++) {
             bank.createAccount(INITIAL_BALANCE);
         }
@@ -112,9 +125,20 @@ public class Main {
         System.out.println("Этап 2, сумма сходится:        " + (phase2Ok ? "OK" : "ОШИБКА"));
         System.out.println("Отрицательных балансов нет:    " + (!hasNegativeBalance ? "OK" : "ОШИБКА (есть баланс < 0)"));
         System.out.println("Журнал согласован с балансами: " + (journalOk ? "OK" : "ОШИБКА"));
-        System.out.println("Записей в журнале: " + bank.getTransactions().size());
+        System.out.println("Записей в журнале: " + bank.getTransactions().size() + " (сохранено в journal.log)");
 
         printRecentTransactions(bank, 10);
+
+        // ---------- Бенчмарк стратегий блокировки ----------
+        runLockBenchmark();
+
+        // ---------- Предложение перейти в интерактивное меню ----------
+        try (Scanner scanner = new Scanner(System.in)) {
+            System.out.print("\nОткрыть интерактивное меню для ручной проверки? (y/n): ");
+            if (scanner.hasNextLine() && scanner.nextLine().trim().equalsIgnoreCase("y")) {
+                runInteractiveMenu(bank, scanner);
+            }
+        }
     }
 
     /**
@@ -141,7 +165,7 @@ public class Main {
                         int toId;
                         do {
                             toId = rnd.nextInt(1, ACCOUNT_COUNT + 1);
-                        } while (toId == fromId); // перевод самому себе не генерируем
+                        } while (toId == fromId);
                         if (bank.transfer(fromId, toId, amount)) stats.transferOk.increment();
                         else stats.transferFailed.increment();
                     } else if (choice < 90) {
@@ -181,6 +205,147 @@ public class Main {
             pool.shutdown();
         }
         return System.currentTimeMillis() - start;
+    }
+
+    /**
+     * Сравнивает производительность тонкой блокировки (замок на каждый счёт в {@link Bank})
+     * и грубой блокировки (один общий монитор {@code synchronized} на все операции банка)
+     * при 100 000 параллельных переводах между 20 счетами в 8 потоках.
+     */
+    private static void runLockBenchmark() {
+        final int benchAccounts = 20;
+        final int benchThreads = 8;
+        final int benchOps = 100_000;
+
+        Bank fineBank = new Bank();
+        for (int i = 0; i < benchAccounts; i++) {
+            fineBank.createAccount(new BigDecimal("10000.00"));
+        }
+
+        Bank coarseBank = new Bank();
+        for (int i = 0; i < benchAccounts; i++) {
+            coarseBank.createAccount(new BigDecimal("10000.00"));
+        }
+        Object globalLock = new Object();
+
+        // Прогрев JIT
+        executeBench(benchThreads, 10_000, benchAccounts,
+                (from, to, amt) -> fineBank.transfer(from, to, amt));
+
+        long fineMs = executeBench(benchThreads, benchOps, benchAccounts,
+                (from, to, amt) -> fineBank.transfer(from, to, amt));
+
+        long coarseMs = executeBench(benchThreads, benchOps, benchAccounts,
+                (from, to, amt) -> {
+                    synchronized (globalLock) {
+                        coarseBank.transfer(from, to, amt);
+                    }
+                });
+
+        System.out.println("\n--- БЕНЧМАРК СТРАТЕГИЙ БЛОКИРОВКИ (100 000 переводов, 20 счетов, 8 потоков) ---");
+        System.out.println("Тонкая блокировка (per-account ReentrantLock): " + fineMs + " мс");
+        System.out.println("Грубая блокировка (глобальный synchronized):   " + coarseMs + " мс");
+    }
+
+    @FunctionalInterface
+    private interface TransferAction {
+        void execute(int from, int to, BigDecimal amount);
+    }
+
+    private static long executeBench(int threads, int totalOps, int accCount, TransferAction action) {
+        ExecutorService pool = Executors.newFixedThreadPool(threads);
+        List<Callable<Void>> tasks = new ArrayList<>();
+        for (int t = 0; t < threads; t++) {
+            int ops = totalOps / threads;
+            tasks.add(() -> {
+                ThreadLocalRandom rnd = ThreadLocalRandom.current();
+                for (int i = 0; i < ops; i++) {
+                    int from = rnd.nextInt(1, accCount + 1);
+                    int to = rnd.nextInt(1, accCount + 1);
+                    if (from != to) {
+                        action.execute(from, to, BigDecimal.ONE);
+                    }
+                }
+                return null;
+            });
+        }
+        long start = System.currentTimeMillis();
+        try {
+            for (Future<Void> f : pool.invokeAll(tasks)) {
+                f.get();
+            }
+        } catch (Exception e) {
+            Thread.currentThread().interrupt();
+        } finally {
+            pool.shutdown();
+        }
+        return System.currentTimeMillis() - start;
+    }
+
+    /** Интерактивное консольное меню для демонстрации ручных операций. */
+    private static void runInteractiveMenu(Bank bank, Scanner scanner) {
+        while (true) {
+            System.out.println("\n=== МЕНЮ БАНКА ===");
+            System.out.println("1. Создать счёт");
+            System.out.println("2. Пополнить счёт");
+            System.out.println("3. Снять средства");
+            System.out.println("4. Перевести между счетами");
+            System.out.println("5. Показать балансы всех счетов");
+            System.out.println("6. Показать последние 10 записей журнала");
+            System.out.println("0. Выход");
+            System.out.print("Выберите действие: ");
+
+            String choice = scanner.nextLine().trim();
+            try {
+                switch (choice) {
+                    case "1" -> {
+                        System.out.print("Начальный баланс: ");
+                        BigDecimal init = new BigDecimal(scanner.nextLine().trim());
+                        Account created = bank.createAccount(init);
+                        System.out.println("Создан счёт #" + created.getId() + " с балансом " + created.getBalance());
+                    }
+                    case "2" -> {
+                        System.out.print("ID счёта: ");
+                        int id = Integer.parseInt(scanner.nextLine().trim());
+                        System.out.print("Сумма пополнения: ");
+                        BigDecimal amt = new BigDecimal(scanner.nextLine().trim());
+                        System.out.println(bank.deposit(id, amt) ? "Успешно пополнено." : "Операция отклонена (см. журнал).");
+                    }
+                    case "3" -> {
+                        System.out.print("ID счёта: ");
+                        int id = Integer.parseInt(scanner.nextLine().trim());
+                        System.out.print("Сумма снятия: ");
+                        BigDecimal amt = new BigDecimal(scanner.nextLine().trim());
+                        System.out.println(bank.withdraw(id, amt) ? "Средства сняты." : "Операция отклонена (см. журнал).");
+                    }
+                    case "4" -> {
+                        System.out.print("ID счёта отправителя: ");
+                        int from = Integer.parseInt(scanner.nextLine().trim());
+                        System.out.print("ID счёта получателя: ");
+                        int to = Integer.parseInt(scanner.nextLine().trim());
+                        System.out.print("Сумма перевода: ");
+                        BigDecimal amt = new BigDecimal(scanner.nextLine().trim());
+                        System.out.println(bank.transfer(from, to, amt) ? "Перевод выполнен." : "Операция отклонена (см. журнал).");
+                    }
+                    case "5" -> {
+                        List<Account> sorted = new ArrayList<>(bank.getAllAccounts());
+                        sorted.sort(Comparator.comparingInt(Account::getId));
+                        for (Account a : sorted) {
+                            System.out.printf("Счёт #%d: %s%n", a.getId(), a.getBalance());
+                        }
+                        System.out.println("Общая сумма в банке: " + bank.getTotalBalance());
+                    }
+                    case "6" -> printRecentTransactions(bank, 10);
+                    case "0" -> {
+                        System.out.println("Завершение работы.");
+                        return;
+                    }
+                    default -> System.out.println("Неизвестная команда.");
+                }
+            } catch (Exception e) {
+                System.out.println("Ошибка ввода: " + e.getMessage());
+            }
+        }
     }
 
     /** Пересчитывает балансы по успешным записям журнала и сравнивает с реальными. */
