@@ -28,3 +28,7 @@ bin/
 
 ### Mac OS ###
 .DS_Store
+
+### Runtime logs & class files ###
+journal.log
+*.class
