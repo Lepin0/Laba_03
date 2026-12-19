@@ -39,7 +39,7 @@ public class Main {
         final LongAdder withdrawnCents = new LongAdder();
     }
 
-    public static void main(String[] args) {
+    public static void main(String[] args) throws InterruptedException {
         if (args.length > 0 && "--menu".equalsIgnoreCase(args[0])) {
             try (Scanner scanner = new Scanner(System.in)) {
                 runInteractiveMenu(new Bank(Path.of("journal.log")), scanner);
@@ -80,9 +80,14 @@ public class Main {
         auditor.setDaemon(true);
         auditor.start();
 
-        long time1 = runWorkload(bank, PHASE1_OPERATIONS, false, phase1);
-        running.set(false);
-        auditor.interrupt();
+        long time1;
+        try {
+            time1 = runWorkload(bank, PHASE1_OPERATIONS, false, phase1);
+        } finally {
+            running.set(false);
+            auditor.interrupt();
+            auditor.join();
+        }
 
         BigDecimal totalAfter1 = bank.getTotalBalance();
         System.out.println("Время выполнения:   " + time1 + " мс");
@@ -125,7 +130,8 @@ public class Main {
         System.out.println("Этап 2, сумма сходится:        " + (phase2Ok ? "OK" : "ОШИБКА"));
         System.out.println("Отрицательных балансов нет:    " + (!hasNegativeBalance ? "OK" : "ОШИБКА (есть баланс < 0)"));
         System.out.println("Журнал согласован с балансами: " + (journalOk ? "OK" : "ОШИБКА"));
-        System.out.println("Записей в журнале: " + bank.getTransactions().size() + " (сохранено в journal.log)");
+        System.out.println("Записей в журнале: " + bank.getTransactions().size()
+                + (bank.hasFileError() ? " (ошибка записи в файл)" : " (сохранено в journal.log)"));
 
         printRecentTransactions(bank, 10);
 
@@ -198,9 +204,9 @@ public class Main {
             }
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
-            System.out.println("Выполнение прервано: " + e.getMessage());
+            throw new IllegalStateException("Выполнение прервано", e);
         } catch (ExecutionException e) {
-            System.out.println("Ошибка в рабочем потоке: " + e.getCause());
+            throw new IllegalStateException("Ошибка в рабочем потоке", e.getCause());
         } finally {
             pool.shutdown();
         }
@@ -217,53 +223,38 @@ public class Main {
         final int benchThreads = 8;
         final int benchOps = 100_000;
 
-        Bank fineBank = new Bank();
-        for (int i = 0; i < benchAccounts; i++) {
-            fineBank.createAccount(new BigDecimal("10000.00"));
-        }
-
-        Bank coarseBank = new Bank();
-        for (int i = 0; i < benchAccounts; i++) {
-            coarseBank.createAccount(new BigDecimal("10000.00"));
-        }
-        Object globalLock = new Object();
-
-        // Прогрев JIT
-        executeBench(benchThreads, 10_000, benchAccounts,
-                (from, to, amt) -> fineBank.transfer(from, to, amt));
-
-        long fineMs = executeBench(benchThreads, benchOps, benchAccounts,
-                (from, to, amt) -> fineBank.transfer(from, to, amt));
-
-        long coarseMs = executeBench(benchThreads, benchOps, benchAccounts,
-                (from, to, amt) -> {
-                    synchronized (globalLock) {
-                        coarseBank.transfer(from, to, amt);
-                    }
-                });
+        benchmarkTransfers(benchThreads, 10_000, benchAccounts, false);
+        benchmarkTransfers(benchThreads, 10_000, benchAccounts, true);
+        long fineMs = benchmarkTransfers(benchThreads, benchOps, benchAccounts, false);
+        long coarseMs = benchmarkTransfers(benchThreads, benchOps, benchAccounts, true);
 
         System.out.println("\n--- БЕНЧМАРК СТРАТЕГИЙ БЛОКИРОВКИ (100 000 переводов, 20 счетов, 8 потоков) ---");
         System.out.println("Тонкая блокировка (per-account ReentrantLock): " + fineMs + " мс");
-        System.out.println("Грубая блокировка (глобальный synchronized):   " + coarseMs + " мс");
+        System.out.println("Те же замки плюс глобальный synchronized:    " + coarseMs + " мс");
     }
 
-    @FunctionalInterface
-    private interface TransferAction {
-        void execute(int from, int to, BigDecimal amount);
-    }
-
-    private static long executeBench(int threads, int totalOps, int accCount, TransferAction action) {
+    private static long benchmarkTransfers(int threads, int totalOps, int accCount, boolean global) {
+        Bank bank = new Bank();
+        for (int i = 0; i < accCount; i++) {
+            bank.createAccount(new BigDecimal("10000.00"));
+        }
+        Object globalLock = new Object();
         ExecutorService pool = Executors.newFixedThreadPool(threads);
         List<Callable<Void>> tasks = new ArrayList<>();
         for (int t = 0; t < threads; t++) {
-            int ops = totalOps / threads;
+            int ops = totalOps / threads + (t < totalOps % threads ? 1 : 0);
             tasks.add(() -> {
                 ThreadLocalRandom rnd = ThreadLocalRandom.current();
                 for (int i = 0; i < ops; i++) {
                     int from = rnd.nextInt(1, accCount + 1);
-                    int to = rnd.nextInt(1, accCount + 1);
-                    if (from != to) {
-                        action.execute(from, to, BigDecimal.ONE);
+                    int to = rnd.nextInt(1, accCount);
+                    if (to >= from) to++;
+                    if (global) {
+                        synchronized (globalLock) {
+                            bank.transfer(from, to, BigDecimal.ONE);
+                        }
+                    } else {
+                        bank.transfer(from, to, BigDecimal.ONE);
                     }
                 }
                 return null;
@@ -274,8 +265,11 @@ public class Main {
             for (Future<Void> f : pool.invokeAll(tasks)) {
                 f.get();
             }
-        } catch (Exception e) {
+        } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
+            throw new IllegalStateException("Бенчмарк прерван", e);
+        } catch (ExecutionException e) {
+            throw new IllegalStateException("Ошибка бенчмарка", e.getCause());
         } finally {
             pool.shutdown();
         }
@@ -295,8 +289,8 @@ public class Main {
             System.out.println("0. Выход");
             System.out.print("Выберите действие: ");
 
-            String choice = scanner.nextLine().trim();
             try {
+                String choice = scanner.nextLine().trim();
                 switch (choice) {
                     case "1" -> {
                         System.out.print("Начальный баланс: ");
@@ -342,7 +336,9 @@ public class Main {
                     }
                     default -> System.out.println("Неизвестная команда.");
                 }
-            } catch (Exception e) {
+            } catch (java.util.NoSuchElementException e) {
+                return;
+            } catch (IllegalArgumentException e) {
                 System.out.println("Ошибка ввода: " + e.getMessage());
             }
         }
@@ -351,7 +347,11 @@ public class Main {
     /** Пересчитывает балансы по успешным записям журнала и сравнивает с реальными. */
     private static boolean verifyJournal(Bank bank) {
         Map<Integer, BigDecimal> replay = new HashMap<>();
-        for (Transaction t : bank.getTransactions()) {
+        List<Transaction> journal = bank.getTransactions();
+        if (journal.size() != ACCOUNT_COUNT + PHASE1_OPERATIONS + PHASE2_OPERATIONS) return false;
+        long seq = 1;
+        for (Transaction t : journal) {
+            if (t.getSeq() != seq++) return false;
             if (t.getStatus() != Transaction.Status.SUCCESS) continue;
             if (t.getFromId() != null) replay.merge(t.getFromId(), t.getAmount().negate(), BigDecimal::add);
             if (t.getToId() != null) replay.merge(t.getToId(), t.getAmount(), BigDecimal::add);

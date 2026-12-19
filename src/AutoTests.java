@@ -1,4 +1,7 @@
 import java.math.BigDecimal;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.Callable;
 import java.util.concurrent.ExecutorService;
@@ -22,7 +25,9 @@ public class AutoTests {
         runTest("4. Операции с несуществующим счётом", AutoTests::testNonExistentAccount);
         runTest("5. Перевод самому себе", AutoTests::testSelfTransfer);
         runTest("6. Целостность журнала транзакций, статусов и порядка seq", AutoTests::testJournalIntegrity);
-        runTest("7. Стресс-тест на deadlock: 100 000 встречных переводов A<->B за <= 10 сек", AutoTests::testNoDeadlock);
+        runTest("7. Стресс-тест на deadlock: по 100 000 переводов в каждую сторону", AutoTests::testNoDeadlock);
+        runTest("8. Параллельная запись в память и файл", AutoTests::testParallelJournal);
+        runTest("9. Одновременные переводы с одного счёта", AutoTests::testOverdraft);
 
         System.out.println("\n=============================================");
         System.out.printf("ИТОГО: пройдено %d, провалено %d%n", passed, failed);
@@ -117,6 +122,58 @@ public class AutoTests {
         assertTx(log.get(5), 6L, Transaction.Type.TRANSFER, Transaction.Status.FAILED);
     }
 
+    private static void testParallelJournal() throws Exception {
+        Path file = Files.createTempFile("bank-test-", ".log");
+        ExecutorService pool = Executors.newFixedThreadPool(8);
+        try {
+            Bank bank = new Bank(file);
+            List<Future<?>> tasks = new ArrayList<>();
+            for (int i = 0; i < 8; i++) {
+                tasks.add(pool.submit(() -> {
+                    Account account = bank.createAccount(BigDecimal.ZERO);
+                    for (int n = 0; n < 100; n++) {
+                        bank.deposit(account.getId(), BigDecimal.ONE);
+                    }
+                }));
+            }
+            for (Future<?> task : tasks) task.get(10, TimeUnit.SECONDS);
+            List<Transaction> journal = bank.getTransactions();
+            List<String> lines = Files.readAllLines(file);
+            assertEquals(808, journal.size(), "Число записей в памяти");
+            assertEquals(journal.size(), lines.size(), "Число строк в файле");
+            for (int i = 0; i < journal.size(); i++) {
+                assertEquals(i + 1L, journal.get(i).getSeq(), "Нарушена нумерация");
+                assertEquals(journal.get(i).toString(), lines.get(i), "Расхождение в строке " + (i + 1));
+            }
+            assertEquals(BigDecimal.valueOf(800), bank.getTotalBalance(), "Сумма пополнений");
+        } finally {
+            pool.shutdownNow();
+            Files.deleteIfExists(file);
+        }
+    }
+
+    private static void testOverdraft() throws Exception {
+        Bank bank = new Bank();
+        Account source = bank.createAccount(BigDecimal.TEN);
+        ExecutorService pool = Executors.newFixedThreadPool(8);
+        try {
+            List<Future<Boolean>> results = new ArrayList<>();
+            for (int i = 0; i < 100; i++) {
+                Account target = bank.createAccount(BigDecimal.ZERO);
+                results.add(pool.submit(() -> bank.transfer(source.getId(), target.getId(), BigDecimal.ONE)));
+            }
+            int successes = 0;
+            for (Future<Boolean> result : results) {
+                if (result.get(10, TimeUnit.SECONDS)) successes++;
+            }
+            assertEquals(10, successes, "Число успешных переводов");
+            assertEquals(BigDecimal.ZERO, source.getBalance(), "Остаток отправителя");
+            assertEquals(BigDecimal.TEN, bank.getTotalBalance(), "Общая сумма");
+        } finally {
+            pool.shutdownNow();
+        }
+    }
+
     private static void testNoDeadlock() throws Exception {
         Bank bank = new Bank();
         Account a = bank.createAccount(new BigDecimal("1000000.00"));
@@ -142,8 +199,11 @@ public class AutoTests {
             Future<Void> f1 = pool.submit(taskAtoB);
             Future<Void> f2 = pool.submit(taskBtoA);
 
-            f1.get(10, TimeUnit.SECONDS);
-            f2.get(10, TimeUnit.SECONDS);
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+            f1.get(deadline - System.nanoTime(), TimeUnit.NANOSECONDS);
+            f2.get(deadline - System.nanoTime(), TimeUnit.NANOSECONDS);
+            assertEquals(2 + iterations * 2, bank.getTransactions().size(), "Число записей");
+            assertEquals(new BigDecimal("1000000.00"), a.getBalance(), "Баланс первого счёта");
 
             assertEquals(initialTotal, bank.getTotalBalance(),
                     "Общая сумма после 200 000 встречных переводов обязана сохраниться");
